@@ -1,5 +1,7 @@
 import logging
 import os
+import time
+import uuid
 from typing import List, Optional, Dict, Any
 from urllib.parse import unquote
 
@@ -17,7 +19,9 @@ from api.config import (
     AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY,
 )
+from api.context_budget import allocate_context_budget, PromptComponents
 from api.data_pipeline import count_tokens, get_file_content
+from api.llm_logger import LLMRequestLogger, create_request_log
 from api.bedrock_client import BedrockClient
 from api.openai_client import OpenAIClient
 from api.openrouter_client import OpenRouterClient
@@ -72,16 +76,9 @@ async def handle_websocket_chat(websocket: WebSocket):
         request_data = await websocket.receive_json()
         request = ChatCompletionRequest(**request_data)
 
-        # Check if request contains very large input
-        input_too_large = False
-        if request.messages and len(request.messages) > 0:
-            last_message = request.messages[-1]
-            if hasattr(last_message, 'content') and last_message.content:
-                tokens = count_tokens(last_message.content, request.provider == "ollama")
-                logger.info(f"Request size: {tokens} tokens")
-                if tokens > 8000:
-                    logger.warning(f"Request exceeds recommended token limit ({tokens} > 7500)")
-                    input_too_large = True
+        # Initialize LLM request logger for this session
+        session_id = str(uuid.uuid4())
+        llm_logger = LLMRequestLogger(session_id)
 
         # Create a new RAG instance for this request
         try:
@@ -189,58 +186,29 @@ async def handle_websocket_chat(websocket: WebSocket):
         # Get the query from the last message
         query = last_message.content
 
-        # Only retrieve documents if input is not too large
-        context_text = ""
+        # Retrieve documents via RAG (always performed; budget allocator handles truncation)
         retrieved_documents = None
+        documents = []
 
-        if not input_too_large:
+        try:
+            rag_query = query
+            if request.filePath:
+                rag_query = f"Contexts related to {request.filePath}"
+                logger.info(f"Modified RAG query to focus on file: {request.filePath}")
+
             try:
-                # If filePath exists, modify the query for RAG to focus on the file
-                rag_query = query
-                if request.filePath:
-                    # Use the file path to get relevant context about the file
-                    rag_query = f"Contexts related to {request.filePath}"
-                    logger.info(f"Modified RAG query to focus on file: {request.filePath}")
+                retrieved_documents = request_rag(rag_query, language=request.language)
 
-                # Try to perform RAG retrieval
-                try:
-                    # This will use the actual RAG implementation
-                    retrieved_documents = request_rag(rag_query, language=request.language)
-
-                    if retrieved_documents and retrieved_documents[0].documents:
-                        # Format context for the prompt in a more structured way
-                        documents = retrieved_documents[0].documents
-                        logger.info(f"Retrieved {len(documents)} documents")
-
-                        # Group documents by file path
-                        docs_by_file = {}
-                        for doc in documents:
-                            file_path = doc.meta_data.get('file_path', 'unknown')
-                            if file_path not in docs_by_file:
-                                docs_by_file[file_path] = []
-                            docs_by_file[file_path].append(doc)
-
-                        # Format context text with file path grouping
-                        context_parts = []
-                        for file_path, docs in docs_by_file.items():
-                            # Add file header with metadata
-                            header = f"## File Path: {file_path}\n\n"
-                            # Add document content
-                            content = "\n\n".join([doc.text for doc in docs])
-
-                            context_parts.append(f"{header}{content}")
-
-                        # Join all parts with clear separation
-                        context_text = "\n\n" + "-" * 10 + "\n\n".join(context_parts)
-                    else:
-                        logger.warning("No documents retrieved from RAG")
-                except Exception as e:
-                    logger.error(f"Error in RAG retrieval: {str(e)}")
-                    # Continue without RAG if there's an error
-
+                if retrieved_documents and retrieved_documents[0].documents:
+                    documents = retrieved_documents[0].documents
+                    logger.info(f"Retrieved {len(documents)} documents")
+                else:
+                    logger.warning("No documents retrieved from RAG")
             except Exception as e:
-                logger.error(f"Error retrieving documents: {str(e)}")
-                context_text = ""
+                logger.error(f"Error in RAG retrieval: {str(e)}")
+
+        except Exception as e:
+            logger.error(f"Error retrieving documents: {str(e)}")
 
         # Get repository information
         repo_url = request.repo_url
@@ -414,34 +382,31 @@ This file contains...
             if not isinstance(turn_id, int) and hasattr(turn, 'user_query') and hasattr(turn, 'assistant_response'):
                 conversation_history += f"<turn>\n<user>{turn.user_query.query_str}</user>\n<assistant>{turn.assistant_response.response_str}</assistant>\n</turn>\n"
 
-        # Create the prompt with context
-        prompt = f"/no_think {system_prompt}\n\n"
+        # Build prompt using context budget allocator
+        components = PromptComponents(
+            system_prompt=system_prompt,
+            conversation_history=conversation_history,
+            file_content=file_content,
+            file_path=request.filePath or "",
+            rag_context_docs=documents,
+            query=query,
+            provider=request.provider,
+        )
 
-        if conversation_history:
-            prompt += f"<conversation_history>\n{conversation_history}</conversation_history>\n\n"
+        model_config_full = get_model_config(request.provider, request.model)
+        max_ctx = model_config_full.get("max_context_tokens")
+        model_config = model_config_full["model_kwargs"]
 
-        # Check if filePath is provided and fetch file content if it exists
-        if file_content:
-            # Add file content to the prompt after conversation history
-            prompt += f"<currentFileContent path=\"{request.filePath}\">\n{file_content}\n</currentFileContent>\n\n"
+        budgeted = allocate_context_budget(components, max_ctx)
+        prompt = budgeted.final_prompt
 
-        # Only include context if it's not empty
-        CONTEXT_START = "<START_OF_CONTEXT>"
-        CONTEXT_END = "<END_OF_CONTEXT>"
-        if context_text.strip():
-            prompt += f"{CONTEXT_START}\n{context_text}\n{CONTEXT_END}\n\n"
-        else:
-            # Add a note that we're skipping RAG due to size constraints or because it's the isolated API
-            logger.info("No context available from RAG")
-            prompt += "<note>Answering without retrieval augmentation.</note>\n\n"
-
-        prompt += f"<query>\n{query}\n</query>\n\nAssistant: "
-
-        model_config = get_model_config(request.provider, request.model)["model_kwargs"]
+        logger.info(
+            f"Budget allocation: total={budgeted.total_tokens}, "
+            f"rag_docs={budgeted.rag_docs_used}/{len(documents)}, "
+            f"truncation={budgeted.truncation_applied}"
+        )
 
         if request.provider == "ollama":
-            prompt += " /no_think"
-
             model = OllamaClient()
             model_kwargs = {
                 "model": model_config["model"],
@@ -571,6 +536,11 @@ This file contains...
                 }
             )
 
+        # LLM call with timing for request logging
+        llm_start_time = time.monotonic()
+        completion_tokens = None
+        llm_error = None
+
         # Process the response based on the provider
         try:
             if request.provider == "ollama":
@@ -581,6 +551,9 @@ This file contains...
                     text = None
                     if isinstance(chunk, dict):
                         text = chunk.get("message", {}).get("content") if isinstance(chunk.get("message"), dict) else chunk.get("message")
+                        # Extract token usage from final chunk
+                        if chunk.get("done"):
+                            completion_tokens = chunk.get("eval_count")
                     else:
                         message = getattr(chunk, "message", None)
                         if message is not None:
@@ -588,6 +561,9 @@ This file contains...
                                 text = message.get("content")
                             else:
                                 text = getattr(message, "content", None)
+                        # Extract token usage from final chunk
+                        if getattr(chunk, "done", False):
+                            completion_tokens = getattr(chunk, "eval_count", None)
 
                     if not text:
                         text = getattr(chunk, 'response', None) or getattr(chunk, 'text', None)
@@ -609,7 +585,13 @@ This file contains...
                     response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
                     # Handle streaming response from OpenRouter
                     async for chunk in response:
-                        await websocket.send_text(chunk)
+                        # Try to extract usage if chunk is structured (not plain text)
+                        if hasattr(chunk, "usage") and chunk.usage:
+                            completion_tokens = getattr(chunk.usage, "completion_tokens", None)
+                        if isinstance(chunk, str):
+                            await websocket.send_text(chunk)
+                        else:
+                            await websocket.send_text(str(chunk))
                     # Explicitly close the WebSocket connection after the response is complete
                     await websocket.close()
                 except Exception as e_openrouter:
@@ -625,6 +607,10 @@ This file contains...
                     response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
                     # Handle streaming response from Openai
                     async for chunk in response:
+                        # Extract usage from final chunk (OpenAI stream_options)
+                        usage = getattr(chunk, "usage", None)
+                        if usage:
+                            completion_tokens = getattr(usage, "completion_tokens", None)
                         choices = getattr(chunk, "choices", [])
                         if len(choices) > 0:
                             delta = getattr(choices[0], "delta", None)
@@ -648,6 +634,10 @@ This file contains...
                         await websocket.send_text(response)
                     else:
                         await websocket.send_text(str(response))
+                    # Extract usage from Bedrock response metadata
+                    usage = getattr(response, "usage", None)
+                    if usage:
+                        completion_tokens = getattr(usage, "output_tokens", None) or getattr(usage, "completion_tokens", None)
                     await websocket.close()
                 except Exception as e_bedrock:
                     logger.error(f"Error with AWS Bedrock API: {str(e_bedrock)}")
@@ -665,6 +655,10 @@ This file contains...
                     response = await model.acall(api_kwargs=api_kwargs, model_type=ModelType.LLM)
                     # Handle streaming response from Azure AI
                     async for chunk in response:
+                        # Extract usage from final chunk
+                        usage = getattr(chunk, "usage", None)
+                        if usage:
+                            completion_tokens = getattr(usage, "completion_tokens", None)
                         choices = getattr(chunk, "choices", [])
                         if len(choices) > 0:
                             delta = getattr(choices[0], "delta", None)
@@ -689,9 +683,15 @@ This file contains...
                     )
                     # DashscopeClient.acall with stream=True returns an async
                     # generator of plain text chunks
+                    last_chunk = None
                     async for text in response:
+                        last_chunk = text
                         if text:
                             await websocket.send_text(text)
+                    # Try to extract usage from final chunk (if structured)
+                    if last_chunk and hasattr(last_chunk, "usage"):
+                        usage = last_chunk.usage
+                        completion_tokens = getattr(usage, "output_tokens", None) or getattr(usage, "completion_tokens", None)
                     # Explicitly close the WebSocket connection after the response is complete
                     await websocket.close()
                 except Exception as e_dashscope:
@@ -707,14 +707,22 @@ This file contains...
             else:
                 # Google Generative AI (default provider)
                 response = model.generate_content(prompt, stream=True)
+                last_chunk = None
                 for chunk in response:
+                    last_chunk = chunk
                     if hasattr(chunk, 'text'):
                         await websocket.send_text(chunk.text)
+                # Extract usage from last chunk's usage_metadata
+                if last_chunk:
+                    usage_meta = getattr(last_chunk, "usage_metadata", None)
+                    if usage_meta:
+                        completion_tokens = getattr(usage_meta, "candidates_token_count", None)
                 await websocket.close()
 
         except Exception as e_outer:
-            logger.error(f"Error in streaming response: {str(e_outer)}")
-            error_message = str(e_outer)
+            llm_error = str(e_outer)
+            logger.error(f"Error in streaming response: {llm_error}")
+            error_message = llm_error
 
             # Check for token limit errors
             if "maximum context length" in error_message or "token limit" in error_message or "too many tokens" in error_message:
@@ -903,6 +911,27 @@ This file contains...
                 await websocket.send_text(f"\nError: {error_message}")
                 # Close the WebSocket connection after sending the error message
                 await websocket.close()
+
+        # Log the LLM request
+        try:
+            duration_ms = int((time.monotonic() - llm_start_time) * 1000)
+            llm_logger.log_request(create_request_log(
+                request_id=str(uuid.uuid4()),
+                session_id=session_id,
+                provider=request.provider,
+                model=request.model or "",
+                prompt_tokens=budgeted.total_tokens,
+                duration_ms=duration_ms,
+                rag_docs_count=budgeted.rag_docs_used,
+                prompt_components=budgeted.token_counts,
+                full_prompt=prompt if os.getenv("DEEPWIKI_LOG_FULL_PROMPT") else "",
+                completion_tokens=completion_tokens,
+                budget_info=budgeted.truncation_applied,
+                error=llm_error,
+            ))
+            logger.info(f"[Session Summary] {llm_logger.get_summary()}")
+        except Exception as log_err:
+            logger.warning(f"Failed to log LLM request: {log_err}")
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")

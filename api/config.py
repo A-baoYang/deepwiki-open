@@ -405,8 +405,16 @@ def get_model_config(provider="google", model=None):
             result["model_kwargs"] = {"model": model, **model_params["options"]}
         else:
             result["model_kwargs"] = {"model": model}
+        # Extract max_context_tokens (used by context budget allocator, not sent to API)
+        if "max_context_tokens" in model_params:
+            result["max_context_tokens"] = model_params["max_context_tokens"]
     else:
         # Standard structure for other providers
-        result["model_kwargs"] = {"model": model, **model_params}
+        # Pop max_context_tokens so it never leaks into model_kwargs
+        params = model_params.copy()
+        max_ctx = params.pop("max_context_tokens", None)
+        result["model_kwargs"] = {"model": model, **params}
+        if max_ctx is not None:
+            result["max_context_tokens"] = max_ctx
 
     return result
