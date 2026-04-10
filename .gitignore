@@ -67,3 +67,9 @@ next-env.d.ts
 
 # ignore adding self-signed certs
 certs/
+
+# generated wiki output
+data/
+
+# archived conversation/debug logs
+docs/archive/
